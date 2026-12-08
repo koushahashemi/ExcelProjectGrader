@@ -7,11 +7,14 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.chart.data_source import AxDataSource, NumData, NumVal, StrData, StrRef, StrVal
+from openpyxl.chart.pivot import PivotSource
+from openpyxl.chart.series import SeriesLabel
 from openpyxl.pivot.cache import CacheDefinition, CacheField, CacheSource, WorksheetSource
 from openpyxl.pivot.table import DataField, Location, RowColField, TableDefinition
 from openpyxl.worksheet.table import Table
 
-from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, formula_matches, grade, load_pair
+from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, formula_matches, grade, load_pair, series_data
 from reports import benchmark, export_report, html_report
 
 
@@ -55,6 +58,30 @@ def submission(path):
 
 
 class TestGrader(unittest.TestCase):
+    def test_pivot_chart_prefers_saved_series_over_referenced_cells(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Year", "Column Labels"])
+        sheet.append([2026, 4])
+        sheet.append(["Grand Total", 4])
+        chart = LineChart()
+        chart.pivotSource = PivotSource(name="PivotTable1", fmtId=0)
+        chart.add_data(Reference(sheet, min_col=2, min_row=2, max_row=3))
+        series = chart.series[0]
+        series.title = SeriesLabel(strRef=StrRef(f="'Sheet'!B1", strCache=StrData(pt=[StrVal(idx=0, v="Online")])))
+        series.cat = AxDataSource(strRef=StrRef(f="'Sheet'!A2:A3", strCache=StrData(pt=[StrVal(idx=0, v="2026")])))
+        series.val.numRef.numCache = NumData(pt=[NumVal(idx=0, v=4)])
+
+        self.assertEqual(("Online", ["2026"], [4]), next(series_data(chart, book))[1:4])
+        chart.pivotSource = None
+        self.assertEqual(("Column Labels", [2026, "Grand Total"], [4, 4]), next(series_data(chart, book))[1:4])
+
+    def test_iso_lookup_accepts_exact_match_whole_sheet_range(self):
+        lookup = "VLOOKUP(DetailTable[[#This Row],[Country]],CountryCodes!1:1048576,3,{})"
+        columns = {"Country": 2}
+        self.assertTrue(formula_matches(lookup.format("FALSE"), "ISO Codes", 2, columns))
+        self.assertFalse(formula_matches(lookup.format("TRUE"), "ISO Codes", 2, columns))
+
     def test_strict_workbook_keeps_chart_and_grades(self):
         with TemporaryDirectory() as directory:
             standard = Path(directory) / "standard.xlsx"

@@ -15,7 +15,7 @@ from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.9"
+VERSION = "1.9.1"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
@@ -185,7 +185,8 @@ def formula_matches(formula, name, row, columns):
     sheet = r"(?:'COUNTRYCODES'|COUNTRYCODES)!"
     country_range = r"\$?A\$?\d+:\$?A\$?\d+"
     iso_range = r"\$?C\$?\d+:\$?C\$?\d+"
-    vlookup = rf"VLOOKUP\(\{{COUNTRY\}},(?:{table_range}|{sheet}\$?A\$?\d+:\$?[C-F]\$?\d+),3,(?:FALSE(?:\(\))?|0)\)"
+    lookup_range = rf"{sheet}(?:\$?A\$?\d+:\$?[C-F]\$?\d+|\$?A:\$?[C-F]|\$?1:\$?1048576)"
+    vlookup = rf"VLOOKUP\(\{{COUNTRY\}},(?:{table_range}|{lookup_range}),3,(?:FALSE(?:\(\))?|0)\)"
     xlookup = (rf"XLOOKUP\(\{{COUNTRY\}},(?:CODESTABLE\[COUNTRY\]|{sheet}{country_range}),"
                rf'(?:CODESTABLE\[ISOCODES\]|{sheet}{iso_range})(?:,(?:[^,()"]|"[^"]*")*(?:,0?(?:,[+-]?[12])?)?)?\)')
     return bool(re.fullmatch(vlookup + "|" + xlookup, body))
@@ -539,10 +540,12 @@ def summary(detail, group):
                     for field in metrics} for label, bucket in buckets.items()}
 
 
-def ref_values(reference, book):
+def ref_values(reference, book, *, prefer_cache=False):
     if reference is None:
         return [], ""
     formula = getattr(reference, "f", None)
+    if prefer_cache and (values := chart_cache_values(reference)):
+        return values, formula or ""
     if formula and "!" in formula:
         sheet, cells = formula.rsplit("!", 1)
         sheet = sheet.strip("'").replace("''", "'")
@@ -556,37 +559,45 @@ def ref_values(reference, book):
                         return values, formula
             except ValueError:
                 pass
+    return chart_cache_values(reference), formula or ""
+
+
+def chart_cache_values(reference):
     cache = getattr(reference, "numCache", None) or getattr(reference, "strCache", None) or reference
     points = getattr(cache, "pt", [])
     if not points:
         levels = getattr(getattr(reference, "multiLvlStrCache", None), "lvl", [])
         points = levels[0].pt if levels else []
-    size = max((p.idx for p in points), default=-1) + 1
+    if not points:
+        return []
+    size = max(getattr(cache, "ptCount", None) or 0, max(p.idx for p in points) + 1)
     if size > 20000:
-        return [], formula or ""
+        return []
     result = [None] * size
     for point in points:
         result[point.idx] = point.v
-    return result, formula or ""
+    return result
 
 
-def axis_values(source, book):
+def axis_values(source, book, *, prefer_cache=False):
     if source is None:
         return [], ""
     return ref_values(next((getattr(source, name) for name in ("numRef", "strRef", "multiLvlStrRef", "numLit", "strLit")
-                            if getattr(source, name, None) is not None), None), book)
+                            if getattr(source, name, None) is not None), None), book, prefer_cache=prefer_cache)
 
 
 def series_data(chart, book):
+    # PivotCharts can exclude totals and use series names that differ from their worksheet references.
+    pivot_chart = chart.pivotSource is not None
     for layer in chart._charts:
         for series in layer.series:
             title = series.title
             label = getattr(title, "v", None)
             if not label and title:
-                values, _ = ref_values(title.strRef, book)
+                values, _ = ref_values(title.strRef, book, prefer_cache=pivot_chart)
                 label = next((value for value in values if value is not None), None)
-            categories, category_ref = axis_values(series.cat or getattr(series, "xVal", None), book)
-            numbers, number_ref = axis_values(series.val or getattr(series, "yVal", None), book)
+            categories, category_ref = axis_values(series.cat or getattr(series, "xVal", None), book, prefer_cache=pivot_chart)
+            numbers, number_ref = axis_values(series.val or getattr(series, "yVal", None), book, prefer_cache=pivot_chart)
             yield type(layer).__name__, label, categories, numbers, category_ref, number_ref
 
 
@@ -928,8 +939,9 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     title_issues = []
     if not sheet or not similar(sheet.title, target):
         title_issues.append(f"sheet name: expected {target}")
-    if not chart or not similar(chart_title(chart.title), title):
-        title_issues.append(f"chart title: {chart_title(chart.title) if chart else 'missing'}")
+    saved_title = chart_title(chart.title) if chart else ""
+    if not similar(saved_title, title):
+        title_issues.append(f"chart title: {saved_title or 'missing'}")
     for axis, label in (("x_axis", "horizontal/category axis title"), ("y_axis", "vertical/value axis title")):
         if not chart or not chart_title(getattr(getattr(chart, axis, None), "title", None)):
             title_issues.append(label)
@@ -1038,7 +1050,7 @@ def grade(path):
                 advisories.append(f"{sheet.title}: worksheet zoom is {sheet.sheet_view.zoomScale}%, expected 100%.")
             if str(cached[sheet.title]["Z1"].value or "").strip().casefold() == "cats":
                 result["marker"] = f"{sheet.title}!Z1 contains “cats”"
-            if not key(path.stem).startswith("salesdata"):
+            if not re.search(r"(?:^|_)sales[\W_]*data", path.stem, re.I):
                 advisories.append("The instructions ask for a Sales Data filename with the student’s last name and ID.")
             result.update(items=items, total=total, level=level(total), advisories=advisories,
                           status="Review suggested" if advisories or any(item["review"] for item in items) else "Scored")
