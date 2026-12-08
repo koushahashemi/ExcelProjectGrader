@@ -15,7 +15,7 @@ from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
@@ -602,10 +602,15 @@ def series_data(chart, book):
             yield type(layer).__name__, label, categories, numbers, category_ref, number_ref
 
 
-def chart_title(title):
-    if title is None or title.tx is None or title.tx.rich is None:
+def chart_title(title, book=None):
+    if title is None or title.tx is None:
         return ""
-    return " ".join(run.t for paragraph in title.tx.rich.p for run in paragraph.r if run.t)
+    if title.tx.rich is not None:
+        return " ".join(run.t for paragraph in title.tx.rich.p for run in paragraph.r if run.t).strip()
+    if book is not None:
+        values, _ = ref_values(title.tx.strRef, book)
+        return next((str(value).strip() for value in values if value is not None and str(value).strip()), "")
+    return ""
 
 
 def metric_label(raw, metrics):
@@ -860,7 +865,6 @@ def chart_type_ok(chart, group):
 
 
 def chart_candidate_items(cached, detail, group, expected, sheet, chart):
-    title = CHARTS[group][0]
     target = f"{group} Chart"
     expected_count = sum(len(values) for values in expected.values())
     group_index = GROUPS.index(group)
@@ -960,22 +964,22 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     title_issues = []
     if not sheet or not similar(sheet.title, target):
         title_issues.append(f"sheet name: expected {target}")
-    saved_title = chart_title(chart.title) if chart else ""
-    if not similar(saved_title, title):
-        title_issues.append(f"chart title: {saved_title or 'missing'}")
+    if not chart or not chart_title(chart.title, cached):
+        title_issues.append("chart title: missing")
     for axis, label in (("x_axis", "horizontal/category axis title"), ("y_axis", "vertical/value axis title")):
-        if not chart or not chart_title(getattr(getattr(chart, axis, None), "title", None)):
+        if not chart or not chart_title(getattr(getattr(chart, axis, None), "title", None), cached):
             title_issues.append(label)
     if group == "Bar" and chart:
         axes = [getattr(chart, axis, None) for axis in ("x_axis", "y_axis")]
         units = any(getattr(axis, "dispUnits", None) or currency(str(getattr(axis, "numFmt", "")))
-                    or currency(chart_title(getattr(axis, "title", None))) for axis in axes)
+                    or currency(chart_title(getattr(axis, "title", None), cached)) for axis in axes)
         if not units:
             title_issues.append("currency or display units")
-    yield rubric_item(index+2, bands(title_issues) if chart else 0, location, f'{target} · “{title}” · appropriate axis titles and units (task 11)',
+    yield rubric_item(index+2, bands(title_issues) if chart else 0, location, f"{target} · chart title and both axis titles (task 11)",
                       "; ".join(title_issues) or "Required labels present",
-                      "Correct the following: " + "; ".join(title_issues) + "." if chart else "Add the chart and its required labels.",
-                      "Axis title wording and visual readability may need instructor review." if chart else "")
+                      ("Correct the following: " + "; ".join(title_issues) + "." if title_issues else "")
+                      if chart else "Add the chart and its required labels.",
+                      "Visual readability may need instructor review." if chart else "")
     pivot_score, pivot_evidence, review, pivot_feedback = pivot_checks(sheet, cached[sheet.title] if sheet else None, group, expected, detail)
     yield rubric_item(index+3, pivot_score, location, "PivotTable mirrors the source summary with appropriate value settings (task 12)",
                       pivot_evidence, pivot_feedback, review)

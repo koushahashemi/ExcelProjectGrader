@@ -46,7 +46,7 @@ def submission(path):
     bar_sheet.append(["Region", "Total Revenue", "Total Cost", "Total Profit"])
     bar_sheet.append(["Asia", 250, 50, 200])
     bar = BarChart()
-    bar.title = "Financial Performance by Region"
+    bar.title = "Regional results"
     bar.x_axis.title = "Region"
     bar.y_axis.title = "USD ($)"
     bar.add_data(Reference(bar_sheet, min_col=2, max_col=4, min_row=1, max_row=2), titles_from_data=True)
