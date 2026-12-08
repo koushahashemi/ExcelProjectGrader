@@ -11,11 +11,13 @@ import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import load_workbook
+from openpyxl.formula import Tokenizer
+from openpyxl.formula.tokenizer import TokenizerError
 from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.9.5"
+VERSION = "1.9.6"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
@@ -193,6 +195,38 @@ def formula_matches(formula, name, row, columns):
     return bool(re.fullmatch(vlookup + "|" + xlookup, body))
 
 
+def has_exact_iso_lookup(formula):
+    if not formula:
+        return False
+    stack, lookups = [], []
+    try:
+        tokens = Tokenizer(formula).items
+    except TokenizerError:
+        return False
+    for token in tokens:
+        if token.subtype == "OPEN":
+            if stack:
+                stack[-1][1][-1].append(token.value)
+            stack.append((token.value.upper().removeprefix("_XLFN.").rstrip("("), [[]]))
+        elif token.subtype == "CLOSE":
+            if not stack:
+                return False
+            function, arguments = stack.pop()
+            index = {"VLOOKUP": 3, "XLOOKUP": 4}.get(function)
+            if index is not None:
+                mode = "".join(arguments[index]).strip().upper() if index < len(arguments) else ""
+                lookups.append(mode in ({"0", "FALSE", "FALSE()"} if index == 3 else {"", "0"}))
+            if stack:
+                stack[-1][1][-1].extend(part for argument in arguments for part in argument)
+                stack[-1][1][-1].append(token.value)
+        elif stack:
+            if token.type == "SEP" and token.subtype == "ARG":
+                stack[-1][1].append([])
+            else:
+                stack[-1][1][-1].append(token.value)
+    return bool(lookups) and all(lookups) and not stack
+
+
 STRICT_OOXML = b"http://purl.oclc.org/ooxml/"
 TRANSITIONAL_OOXML = b"http://schemas.openxmlformats.org/"
 XML_MARKUP = re.compile(rb'<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>', re.DOTALL)
@@ -316,11 +350,7 @@ class Detail:
             end = day(get("Ship Date"), self.sheet.parent.epoch)
             return (end - start).days if start and end else None
         if name == "Order Status":
-            elapsed = get("Days to Fulfil")
-            if isinstance(elapsed, timedelta):
-                elapsed = elapsed.days
-            if elapsed is None:
-                elapsed = self.expected(row, "Days to Fulfil")
+            elapsed = self.expected(row, "Days to Fulfil")
             return ("Delayed" if key(get("Order Priority")) == "c" and elapsed > 14 else "On time") if numeric(elapsed) else None
         return COUNTRIES.get(key(get("Country")))
 
@@ -391,14 +421,14 @@ def format_items(detail):
         header = sheet.cell(detail.header, column)
         default = sheet.sheet_format.defaultColWidth or 8.43
         available = width(header, default)
-        samples = [(header, header.value)] + [(detail.cell(row, name), detail.value(row, name)) for row in detail.rows]
+        samples = [(detail.cell(row, name), detail.value(row, name)) for row in detail.rows]
         if any(not cell.alignment.wrap_text and not cell.alignment.shrink_to_fit
                and display_width(cell, value, name) > available + 1.5 for cell, value in samples):
             narrow.append(f"{header.column_letter} ({name}, width {available:g})")
         if name not in INITIAL_TYPE_COLUMNS:
             continue
         invalid = []
-        for cell, value in samples[1:]:
+        for cell, value in samples:
             valid = value is not None and format_ok(cell, name, value)
             if name == "ISO Codes":
                 valid = (isinstance(value, str) or (value is None and cell.data_type == "f")) and format_ok(cell, name, value)
@@ -448,7 +478,8 @@ def formula_items(detail):
                     "Ship Date − Order Date", 'IF with AND: critical (C) and more than 14 days → Delayed, otherwise On time',
                     "Exact-match VLOOKUP or XLOOKUP of Country returning the three-character ISO code"]
     for offset, (name, expected_text) in enumerate(zip(FORMULAS, expectations)):
-        good, uncertain, errors, fmt, harmless = [], [], [], [], []
+        good, uncertain, errors, fmt, harmless, unverified = [], [], [], [], [], []
+        check_result = name in {"Order Status", "ISO Codes"}
         seen_required = 0
         for row in detail.rows:
             cell = detail.cell(row, name)
@@ -460,12 +491,18 @@ def formula_items(detail):
             if formula and required:
                 seen_required += 1
             matched = formula_matches(formula, name, row, detail.columns)
-            cache_correct = value is not None and expected is not None and equal(value, expected)
+            cache_correct = value is not None and expected is not None and (
+                value.strip().casefold() == expected.casefold() if check_result and isinstance(value, str)
+                else equal(value, expected)
+            )
             iso_numeric = name == "ISO Codes" and numeric(value)
+            equivalent = (not check_result or name == "Order Status" or has_exact_iso_lookup(formula))
             if formula and required and ((matched and (value is None or expected is None or cache_correct or iso_numeric))
-                                         or (cache_correct and name not in {"Order Status", "ISO Codes"})):
+                                         or (cache_correct and equivalent)):
                 good.append(row)
-                if not matched or expected is None:
+                if check_result and (value is None or expected is None):
+                    unverified.append(row)
+                elif not check_result and (not matched or expected is None):
                     uncertain.append(row)
                 if name != "ISO Codes" and not format_ok(cell, name, value):
                     # Numeric formats leave text unchanged unless they provide a
@@ -478,6 +515,8 @@ def formula_items(detail):
                         fmt.append(row)
             else:
                 errors.append((row, f"{cell.coordinate if cell else 'Missing column'}: {formula or value!s} → {value!s}; expected {expected!s}"))
+                if check_result and formula and required and (value is None or expected is None):
+                    unverified.append(row)
                 if formula and required and (value is None or cache_correct) and not matched:
                     uncertain.append(row)
         position_issue = False
@@ -497,7 +536,12 @@ def formula_items(detail):
             detected += "\n" + "\n".join(message for _, message in errors[:20])
         issues = []
         if errors:
-            labels = "Use the required formula and check its results" if name != "ISO Codes" else "Use exact-match VLOOKUP or XLOOKUP to return the three-letter ISO code"
+            labels = (
+                "Use an IF formula and check that the saved result matches the priority and dates"
+                if name == "Order Status" else
+                "Use exact-match VLOOKUP or XLOOKUP and check that the saved code matches the country"
+                if name == "ISO Codes" else "Use the required formula and check its results"
+            )
             issues.append(f"{labels} in {detail.location(name, [row for row, _ in errors])}.")
         if fmt:
             target = {
@@ -510,9 +554,12 @@ def formula_items(detail):
             issues.append(f"Move {name} {target}.")
         if not detail.rows:
             issues.append("No transaction rows were available to check this formula.")
-        yield rubric_item(7+offset, score, detail.location(name, [row for row, _ in errors] or fmt or uncertain),
+        review = (f"Could not verify the saved formula result in {len(unverified)} row(s). Check the inputs and save after recalculating in Excel."
+                  if unverified else
+                  f"Review {len(uncertain)} row(s) whose formula equivalence or inputs could not be fully verified." if uncertain else "")
+        yield rubric_item(7+offset, score, detail.location(name, [row for row, _ in errors] or fmt or unverified or uncertain),
                           expected_text, detected, " ".join(issues),
-                          f"Review {len(uncertain)} row(s) whose formula equivalence or inputs could not be fully verified." if uncertain else "")
+                          review)
 
 
 CHARTS = {
@@ -639,7 +686,7 @@ def category_key(value, group):
     return key(value)
 
 
-def compare_summary(rows, expected):
+def compare_summary(rows, expected, *, labels=None):
     expected_cells = {(label, metric): value for label, metrics in expected.items() for metric, value in metrics.items()}
     if not expected_cells:
         return 0, 0, []
@@ -651,8 +698,9 @@ def compare_summary(rows, expected):
             matches += 1
         else:
             expected_text = format(value, ",.8f").rstrip("0").rstrip(".")
-            found_text = "blank or missing" if found is None else str(found)
-            mismatches.append(f"{position[0]} / {position[1]}: expected {expected_text}, found {found_text}")
+            label = (labels or {}).get(position[0], position[0])
+            found_text = format(found, ",.8f").rstrip("0").rstrip(".") if numeric(found) else "blank or missing"
+            mismatches.append(f"{label} / {position[1]}: expected {expected_text}, found {found_text}")
     extras = set(rows) - set(expected_cells)
     mismatches.extend(f"Unexpected category / metric: {label} / {metric}" for label, metric in sorted(extras))
     return matches, len(expected_cells), mismatches
@@ -684,7 +732,7 @@ def chart_matrix(series, expected, group, *, blanks_as_zero=False):
     return matrix, captured, unresolved
 
 
-def aggregate_tables(sheet, cached, expected, group):
+def aggregate_tables(sheet, cached, expected, group, *, labels=None):
     metrics = {field for bucket in expected.values() for field in bucket}
     best = (0, 0, [], "", False)
     if not hasattr(sheet, "_cells") or not metrics:
@@ -730,7 +778,7 @@ def aggregate_tables(sheet, cached, expected, group):
         # A transaction list repeats group labels instead of summarizing them.
         if len(row_names) > len(expected) and len(set(row_names)) < len(row_names):
             continue
-        matches, total, differences = compare_summary(matrix, expected)
+        matches, total, differences = compare_summary(matrix, expected, labels=labels)
         if (matches, -len(differences), len(matrix)) > (best[0], -len(best[2]), best[1]) or (matrix and not best[3]):
             end = get_column_letter(max(col, *headings.values()))
             best = (matches, len(matrix), differences, f"{sheet.title}!{get_column_letter(left)}{row}:{end}{row+len(row_names)}", False)
@@ -741,7 +789,7 @@ def aggregate_tables(sheet, cached, expected, group):
             continue
         matrix = summarize_pivot_source(cached, ref, group)
         if matrix:
-            matches, _, differences = compare_summary(matrix, expected)
+            matches, _, differences = compare_summary(matrix, expected, labels=labels)
             if not best[3] or (matches, -len(differences)) > (best[0], -len(best[2])):
                 best = (matches, len(matrix), differences, f"{sheet.title}!{ref}", True)
     return best
@@ -830,7 +878,7 @@ def pivot_source_kind(source, chart_sheet, detail):
     return "", "The PivotTable source could not be verified."
 
 
-def pivot_checks(sheet, cached, group, expected, detail, local_summary=""):
+def pivot_checks(sheet, cached, group, expected, detail, local_summary="", *, labels=None):
     if not sheet or not getattr(sheet, "_pivots", []):
         return 0, "No PivotTable on the chart worksheet", "", "Create a PivotTable on the chart worksheet."
     best = (0, "", "", "")
@@ -895,7 +943,7 @@ def pivot_checks(sheet, cached, group, expected, detail, local_summary=""):
                             value = 0
                         if channel and numeric(value):
                             matrix[(year, channel)] = value
-        matches, count, differences = compare_summary(matrix, expected)
+        matches, count, differences = compare_summary(matrix, expected, labels=labels)
         formats = True
         if group == "Bar":
             from openpyxl.styles.numbers import BUILTIN_FORMATS
@@ -920,12 +968,14 @@ def pivot_checks(sheet, cached, group, expected, detail, local_summary=""):
         if source_issue:
             issues.append(source_issue + " Use DetailTable or a copied transaction range instead.")
         if bypasses_summary:
-            issues.append(f"Use the aggregation range on this worksheet ({local_summary}) as the PivotTable source instead of the main Detail data.")
+            issues.append(f"The PivotTable uses the {detail.sheet.title} worksheet directly. "
+                          f"Use the local aggregation range ({local_summary}) as its source instead.")
         if not settings:
             issues.append("Group by year and sales channel and count orders in the PivotTable."
                           if group == "Line" else "Correct the PivotTable grouping or value-field aggregation.")
         if not count or matches != count or differences:
-            issues.append(f"The saved PivotTable matches {matches} of {count} expected summary values.")
+            issues.append(f"The PivotTable results do not match the expected values calculated from the "
+                          f"{detail.sheet.title} worksheet. {matches} of {count} values match.")
             if differences:
                 issues.append(differences[0] + ".")
         if not fills_blanks and any(value == 0 and (label, metric) not in matrix
@@ -934,7 +984,7 @@ def pivot_checks(sheet, cached, group, expected, detail, local_summary=""):
         if not formats:
             issues.append("Set the PivotTable value fields to Currency or Accounting.")
         if issues and count and matches == count and not differences:
-            issues.insert(0, f"All {count} saved summary values are correct.")
+            issues.insert(0, f"All {count} saved PivotTable values match the expected values calculated from the {detail.sheet.title} worksheet.")
         if score > best[0]:
             best = score, evidence, review, " ".join(issues)
     return best
@@ -971,14 +1021,20 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     group_index = GROUPS.index(group)
     index = 13 + group_index * 4
     location = sheet.title if sheet is not None else target
+    category_names = {}
+    if group == "Bar":
+        category_names = {key(region): str(region).strip() for row in detail.rows
+                          if (region := detail.value(row, "Region")) is not None}
+    elif group == "Combo":
+        category_names = {priority: priority.upper() for priority in expected}
     data = list(series_data(chart, cached)) if chart else []
     matrix, captured, unresolved = chart_matrix(
         data, expected, group, blanks_as_zero=bool(chart and chart.display_blanks == "zero")
     )
-    matches, count, differences = compare_summary(matrix, expected)
+    matches, count, differences = compare_summary(matrix, expected, labels=category_names)
     chart_refs = "\n".join(f"{kind}: {label!s} · categories {categories or '(embedded)'} · values {values or '(embedded)'}"
                            for kind, label, _, _, categories, values in data)
-    table = (aggregate_tables(sheet, cached[sheet.title], expected, group)
+    table = (aggregate_tables(sheet, cached[sheet.title], expected, group, labels=category_names)
              if sheet is not None and hasattr(sheet, "_cells") else (0, 0, [], "", False))
     table_matches, _, table_diffs, address, source_rows = table
     full_table = bool(expected_count and table_matches == expected_count and not table_diffs)
@@ -993,7 +1049,9 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
         issues.append(f"Could not identify a {group.lower()} summary or usable local PivotTable source on {location}.")
     elif not full_table:
         details = f" {table_diffs[0]}." if table_diffs else ""
-        issues.append(f"Only {table_matches} of {expected_count} expected summary values match DetailTable.{details}")
+        subject = "The totals calculated from the local PivotTable source" if source_rows else "The saved summary values"
+        issues.append(f"{subject} do not match the expected values calculated from the {detail.sheet.title} worksheet. "
+                      f"{table_matches} of {expected_count} values match.{details}")
     evidence_kind = "Totals calculated from the local PivotTable source" if source_rows else "Saved summary values"
     yield rubric_item(index, aggregation, address or location, f"Local {group.lower()} aggregation of DetailTable (task 11)",
                       f"{evidence_kind}: {table_matches}/{expected_count} matched\n" + "\n".join(table_diffs[:12]),
@@ -1080,7 +1138,8 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
                       if chart else "Add the chart and its required labels.",
                       "Visual readability may need instructor review." if chart else "")
     pivot_score, pivot_evidence, review, pivot_feedback = pivot_checks(
-        sheet, cached[sheet.title] if sheet else None, group, expected, detail, address if full_table else ""
+        sheet, cached[sheet.title] if sheet else None, group, expected, detail, address if full_table else "",
+        labels=category_names,
     )
     yield rubric_item(index+3, pivot_score, location, "PivotTable mirrors the source summary with appropriate value settings (task 12)",
                       pivot_evidence, pivot_feedback, review)

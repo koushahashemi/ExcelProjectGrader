@@ -15,7 +15,7 @@ from openpyxl.pivot.table import DataField, Location, RowColField, TableDefiniti
 from openpyxl.worksheet.table import Table
 
 from grader import (COUNTRY_ROWS, MAXIMUM, RUBRIC, Detail, chart_matrix, compare_summary,
-                    formula_items, formula_matches, grade, load_pair, series_data)
+                    format_items, formula_items, formula_matches, grade, load_pair, series_data)
 from reports import benchmark, export_report, html_report
 
 
@@ -59,6 +59,44 @@ def submission(path):
 
 
 class TestGrader(unittest.TestCase):
+    def test_saved_iso_and_status_results_support_equivalent_formulas(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.xlsx"
+            submission(path)
+            book, cached = load_pair(path)
+            try:
+                sheet = book["Detail"]
+                values = cached["Detail"]
+                sheet["C2"] = "=UPPER(VLOOKUP(TRIM(B2),CodesTable,3,FALSE))"
+                values["C2"] = "AFG"
+                sheet["Q2"] = '=IF(F2="C",IF(H2-G2>14,"Delayed","On time"),"On time")'
+                values["P2"] = 0
+                values["Q2"] = "Delayed"
+                detail = Detail(sheet, values)
+                results = {item["name"]: item for item in formula_items(detail)}
+                self.assertEqual(2, results["ISO Codes"]["score"])
+                self.assertEqual(2, results["Order Status"]["score"])
+                sheet["C2"] = sheet["C2"].value.replace("FALSE", "TRUE")
+                values["Q2"] = "On time"
+                results = {item["name"]: item for item in formula_items(detail)}
+                self.assertEqual(1, results["ISO Codes"]["score"])
+                self.assertEqual(1, results["Order Status"]["score"])
+            finally:
+                book.close()
+                cached.close()
+
+    def test_column_width_ignores_headings_and_checks_data(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Region", "Country", "Item Type"])
+        sheet.append(["Asia", "Japan", "Fruit"])
+        sheet.column_dimensions["C"].width = 5
+        detail = Detail(sheet, sheet)
+        self.assertEqual(2, format_items(detail)[0]["score"])
+        sheet["C2"] = "Household supplies"
+        self.assertEqual(1, format_items(detail)[0]["score"])
+        book.close()
+
     def test_order_status_allows_alignment_padding_in_text_format_section(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "sample.xlsx"
@@ -220,7 +258,7 @@ class TestGrader(unittest.TestCase):
             for index in (13, 17, 18, 19, 21, 22, 23):
                 self.assertEqual(outcome["items"][index]["score"], 2, outcome["items"][index])
             self.assertEqual(outcome["items"][16]["score"], 1)
-            self.assertIn("instead of the main Detail data", outcome["items"][16]["feedback"])
+            self.assertIn("uses the Detail worksheet directly", outcome["items"][16]["feedback"])
 
             book = load_workbook(BytesIO(path.read_bytes()))
             bar_sheet = book["Bar Chart"]
