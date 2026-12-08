@@ -1227,8 +1227,14 @@ def grade(path):
                 advisories.append(f"Workbook has {len(book.worksheets)} regular worksheets; the instructions require at least five.")
             if (sheet.sheet_view.zoomScale or 100) != 100:
                 advisories.append(f"{sheet.title}: worksheet zoom is {sheet.sheet_view.zoomScale}%, expected 100%.")
-            if str(cached[sheet.title]["Z1"].value or "").strip().casefold() == "cats":
-                result["marker"] = f"{sheet.title}!Z1 contains “cats”"
+            markers = sorted(
+                (cell for cell in cached[sheet.title]._cells.values()
+                 if isinstance(cell.value, str) and cell.value.strip().casefold() == "cats"),
+                key=lambda cell: (cell.row, cell.column),
+            )
+            if markers:
+                locations = ", ".join(f"{sheet.title}!{cell.coordinate}" for cell in markers)
+                result["marker"] = f"“cats” found in {locations}"
             if not re.search(r"(?:^|_)sales[\W_]*data", path.stem, re.I):
                 advisories.append("The instructions ask for a Sales Data filename with the student’s last name and ID.")
             result.update(items=items, total=total, level=level(total), advisories=advisories,

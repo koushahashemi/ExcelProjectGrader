@@ -59,6 +59,9 @@ class TestVersion110(unittest.TestCase):
             detail["J2"].number_format = "0%"
             detail["L2"].number_format = "General"
             detail.column_dimensions["B"].width = 3
+            detail["Z1"] = "wildcats"
+            detail["AA1"] = " Cats "
+            detail["AB12"] = "CATS"
             book.save(dodgy)
             book.close()
             result = grade(dodgy)
@@ -71,11 +74,11 @@ class TestVersion110(unittest.TestCase):
             self.assertNotIn("Order Status", items["Data types"]["detected"])
             self.assertEqual(items["Order Status"]["score"], 1)
             self.assertIn("B (Country", items["Column widths"]["feedback"])
-            self.assertIn("Detail!Z1", result["marker"])
+            self.assertEqual("“cats” found in Detail!AA1, Detail!AB12", result["marker"])
             for kind in ("csv", "txt", "json", "html", "feedback"):
                 output = root / kind
                 export_report(output, [result], kind)
-                self.assertEqual("Detail!Z1" in output.read_text(encoding="utf-8-sig"), kind != "feedback")
+                self.assertEqual("Detail!AA1" in output.read_text(encoding="utf-8-sig"), kind != "feedback")
 
     def test_comparison_and_collision_safe_trim(self):
         with TemporaryDirectory() as directory:
