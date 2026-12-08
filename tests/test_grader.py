@@ -113,13 +113,18 @@ class TestGrader(unittest.TestCase):
                 book.close()
                 cached.close()
 
-    def test_chart_can_display_a_blank_as_an_expected_zero(self):
-        expected = {"2024": {"Online": 4}, "2025": {"Online": 0}, "2026": {"Online": 2}}
-        series = [("LineChart", "Online", [2024, 2025, 2026], [4, None, None], "years", "orders")]
-        points, _, _ = chart_matrix(series, expected, "Line", blanks_as_zero=True)
-        self.assertEqual({("2024", "Online"): 4, ("2025", "Online"): 0}, points)
-        points, _, _ = chart_matrix(series, expected, "Line")
-        self.assertEqual({("2024", "Online"): 4}, points)
+    def test_charts_accept_blanks_only_for_expected_zero_values(self):
+        for group, kind, metric, categories in (
+            ("Bar", "BarChart", "Total Revenue", ("Asia", "Europe", "Africa")),
+            ("Line", "LineChart", "Online", ("2024", "2025", "2026")),
+            ("Combo", "BarChart", "Units Sold", ("C", "H", "M")),
+        ):
+            with self.subTest(group=group):
+                first, second, third = (label.lower() for label in categories)
+                expected = {first: {metric: 4}, second: {metric: 0}, third: {metric: 2}}
+                series = [(kind, metric, categories, [4, None, None], "categories", "values")]
+                points, _, _ = chart_matrix(series, expected, group)
+                self.assertEqual({(first, metric): 4, (second, metric): 0}, points)
 
     def test_iso_lookup_keeps_qualified_range_when_it_starts_on_the_formula_row(self):
         formula = "=VLOOKUP(B2, CountryCodes!$A$2:$C$243, 3, 0)"

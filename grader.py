@@ -17,7 +17,7 @@ from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.9.6"
+VERSION = "1.9.7"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
@@ -706,7 +706,7 @@ def compare_summary(rows, expected, *, labels=None):
     return matches, len(expected_cells), mismatches
 
 
-def chart_matrix(series, expected, group, *, blanks_as_zero=False):
+def chart_matrix(series, expected, group):
     matrix, captured, unresolved = {}, 0, 0
     metrics = {field for bucket in expected.values() for field in bucket}
     for _, label, categories, numbers, _, number_ref in series:
@@ -719,7 +719,7 @@ def chart_matrix(series, expected, group, *, blanks_as_zero=False):
             if category is None:
                 continue
             category = category_key(category, group)
-            if (blanks_as_zero and (numbers or number_ref) and number in (None, "")
+            if ((numbers or number_ref) and number in (None, "")
                     and expected.get(category, {}).get(metric) == 0):
                 number = 0
             if number is not None:
@@ -1028,9 +1028,7 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     elif group == "Combo":
         category_names = {priority: priority.upper() for priority in expected}
     data = list(series_data(chart, cached)) if chart else []
-    matrix, captured, unresolved = chart_matrix(
-        data, expected, group, blanks_as_zero=bool(chart and chart.display_blanks == "zero")
-    )
+    matrix, captured, unresolved = chart_matrix(data, expected, group)
     matches, count, differences = compare_summary(matrix, expected, labels=category_names)
     chart_refs = "\n".join(f"{kind}: {label!s} · categories {categories or '(embedded)'} · values {values or '(embedded)'}"
                            for kind, label, _, _, categories, values in data)
