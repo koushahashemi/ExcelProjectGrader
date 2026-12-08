@@ -14,7 +14,7 @@ from openpyxl.pivot.cache import CacheDefinition, CacheField, CacheSource, Works
 from openpyxl.pivot.table import DataField, Location, RowColField, TableDefinition
 from openpyxl.worksheet.table import Table
 
-from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, formula_matches, grade, load_pair, series_data
+from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, compare_summary, formula_matches, grade, load_pair, series_data
 from reports import benchmark, export_report, html_report
 
 
@@ -58,6 +58,14 @@ def submission(path):
 
 
 class TestGrader(unittest.TestCase):
+    def test_missing_summary_point_does_not_count_as_zero(self):
+        expected = {"2026": {"Online": 4, "Retail": 0}}
+        points = {("2026", "Online"): 4}
+        self.assertEqual((1, 2, ["2026 / Retail: expected 0, found blank or missing"]),
+                         compare_summary(points, expected))
+        points["2026", "Retail"] = 0
+        self.assertEqual((2, 2, []), compare_summary(points, expected))
+
     def test_pivot_chart_prefers_saved_series_over_referenced_cells(self):
         book = Workbook()
         sheet = book.active

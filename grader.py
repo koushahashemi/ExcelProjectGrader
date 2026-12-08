@@ -629,15 +629,14 @@ def compare_summary(rows, expected):
         return 0, 0, []
     mismatches = []
     matches = 0
-    labels = {label for label, _ in rows}
     for position, value in expected_cells.items():
         found = rows.get(position)
-        if found is None and value == 0 and position[0] in labels:
-            matches += 1
-        elif equal(found, value):
+        if equal(found, value):
             matches += 1
         else:
-            mismatches.append(f"{position[0]} / {position[1]}: expected {format(value, ',.8f').rstrip('0').rstrip('.')}, found {found}")
+            expected_text = format(value, ",.8f").rstrip("0").rstrip(".")
+            found_text = "blank or missing" if found is None else str(found)
+            mismatches.append(f"{position[0]} / {position[1]}: expected {expected_text}, found {found_text}")
     extras = set(rows) - set(expected_cells)
     mismatches.extend(f"Unexpected category / metric: {label} / {metric}" for label, metric in sorted(extras))
     return matches, len(expected_cells), mismatches
@@ -771,6 +770,9 @@ def pivot_checks(sheet, cached, group, expected, detail):
                                for f in cache.cacheFields) if cache else False
             settings = settings and (grouped_date or any(key(f) in {"year", "years", "orderyear"} for f in rows + columns))
         left, top, right, bottom = range_boundaries(location)
+        fills_blanks = pivot.showMissing and bool(
+            re.fullmatch(r"[+-]?0+(?:\.0+)?", (pivot.missingCaption or "").strip())
+        )
         matrix = {}
         for column in range(left+1, min(right, left+40)+1):
             metric = next((item for row in range(top, min(top+4, bottom+1))
@@ -780,6 +782,8 @@ def pivot_checks(sheet, cached, group, expected, detail):
             for row in range(top+1, min(bottom, top+len(expected)+12)+1):
                 label = category_key(cached.cell(row, left).value, group)
                 value = cached.cell(row, column).value
+                if fills_blanks and value in (None, "", pivot.missingCaption):
+                    value = 0
                 if label in expected and numeric(value):
                     matrix[(label, metric)] = value
         if group == "Line" and columns and len(columns) >= 1:
@@ -791,6 +795,8 @@ def pivot_checks(sheet, cached, group, expected, detail):
                     for row in range(top+1, min(bottom, top+18)+1):
                         channel = metric_label(cached.cell(row, left).value, metric_names)
                         value = cached.cell(row, column).value
+                        if fills_blanks and value in (None, "", pivot.missingCaption):
+                            value = 0
                         if channel and numeric(value):
                             matrix[(year, channel)] = value
         matches, count, differences = compare_summary(matrix, expected)
@@ -822,6 +828,9 @@ def pivot_checks(sheet, cached, group, expected, detail):
                           if group == "Line" else "Correct the PivotTable grouping or value-field aggregation.")
         if not count or matches != count or differences:
             issues.append(f"The saved PivotTable matches {matches} of {count} expected summary values.")
+        if not fills_blanks and any(value == 0 and (label, metric) not in matrix
+                                   for label, metrics in expected.items() for metric, value in metrics.items()):
+            issues.append('In PivotTable Options, set “For empty cells show” to 0 where zero counts or totals are expected.')
         if not formats:
             issues.append("Set the PivotTable value fields to Currency or Accounting.")
         if issues and count and matches == count and not differences:
@@ -925,6 +934,8 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
                 chart_issues.append("Put the Average Days to Fulfil line on a secondary vertical axis.")
             correct_data = correct_data and correct_layers and not (extra or repeated) and secondary
         extras_explained = grand_total or (group == "Combo" and bool(extra or repeated))
+        if expected_positions - matrix.keys():
+            chart_issues.append("Fill missing chart values in the source data. Use 0 where a zero count or total is expected.")
         if not correct_data and not line_axis_wrong and (matches != count or unresolved or
                                                         (differences and not extras_explained)):
             chart_issues.append(f"The plotted series or values differ from the required data ({matches}/{count} values match).")
