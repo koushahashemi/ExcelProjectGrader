@@ -14,7 +14,8 @@ from openpyxl.pivot.cache import CacheDefinition, CacheField, CacheSource, Works
 from openpyxl.pivot.table import DataField, Location, RowColField, TableDefinition
 from openpyxl.worksheet.table import Table
 
-from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, chart_matrix, compare_summary, formula_matches, grade, load_pair, series_data
+from grader import (COUNTRY_ROWS, MAXIMUM, RUBRIC, Detail, chart_matrix, compare_summary,
+                    formula_items, formula_matches, grade, load_pair, series_data)
 from reports import benchmark, export_report, html_report
 
 
@@ -58,6 +59,22 @@ def submission(path):
 
 
 class TestGrader(unittest.TestCase):
+    def test_order_status_allows_alignment_padding_in_text_format_section(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.xlsx"
+            submission(path)
+            book, cached = load_pair(path)
+            try:
+                sheet = book["Detail"]
+                sheet["Q2"].number_format = r'_-"$"* #,##0_-;\-"$"* #,##0_-;_-"$"* "-"??_-;_-@_-'
+                cached["Detail"]["Q2"] = "Delayed"
+                result = next(item for item in formula_items(Detail(sheet, cached["Detail"]))
+                              if item["name"] == "Order Status")
+                self.assertEqual(2, result["score"], result)
+            finally:
+                book.close()
+                cached.close()
+
     def test_chart_can_display_a_blank_as_an_expected_zero(self):
         expected = {"2024": {"Online": 4}, "2025": {"Online": 0}, "2026": {"Online": 2}}
         series = [("LineChart", "Online", [2024, 2025, 2026], [4, None, None], "years", "orders")]

@@ -15,7 +15,7 @@ from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.9.3"
+VERSION = "1.9.4"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
@@ -413,11 +413,19 @@ def format_items(detail):
     tables = list(sheet.tables.values())
     table = next((t for t in tables if key(t.name) == "detailtable"), tables[0] if tables else None)
     proper = False
+    table_issues = []
+    if not table:
+        table_issues.append("Create an Excel table covering the transaction data and name it DetailTable.")
+    elif key(table.name) != "detailtable":
+        table_issues.append(f"Rename {table.name} to DetailTable.")
     if table and detail.columns and detail.rows:
         left, top, right, bottom = range_boundaries(table.ref)
-        proper = (key(table.name) == "detailtable" and top == detail.header
-                  and left <= min(detail.columns.values()) and right >= max(detail.columns.values())
-                  and bottom - bool(table.totalsRowCount) == max(detail.rows))
+        covers_data = (top == detail.header and left <= min(detail.columns.values())
+                       and right >= max(detail.columns.values())
+                       and bottom - bool(table.totalsRowCount) == max(detail.rows))
+        if not covers_data:
+            table_issues.append(f"Resize the table from {table.ref} to cover all transaction headers and rows.")
+        proper = covers_data and not table_issues
     return [
         rubric_item(4, bands(narrow) if detail.rows else 0, sheet.title, "Widths that display data (task 1)",
                     "; ".join(narrow) or "No narrow columns detected",
@@ -430,7 +438,8 @@ def format_items(detail):
                     "Incorrect data types or formats: " + ", ".join(mistyped) + "." if mistyped else
                     "" if detail.rows else "No transaction rows were available to check data types."),
         rubric_item(6, 2 if proper else 1 if table else 0, sheet.title, "DetailTable covers the transaction data (task 2)",
-                    ", ".join(f"{t.name} {t.ref}" for t in tables) or "No Excel table", "Create or correct DetailTable and its data range."),
+                    ", ".join(f"{t.name} {t.ref}" for t in tables) or "No Excel table",
+                    " ".join(table_issues) or ("" if proper else "Create or correct DetailTable and its data range.")),
     ]
 
 
@@ -462,7 +471,8 @@ def formula_items(detail):
                     # Numeric formats leave text unchanged unless they provide a
                     # custom text section that overrides its normal display.
                     if name == "Order Status" and cache_correct and isinstance(value, str) and (
-                            len(cell.number_format.split(";")) < 4 or cell.number_format.split(";")[3].strip() == "@"):
+                            len(cell.number_format.split(";")) < 4
+                            or re.fullmatch(r"(?:\s|_.)*@(?:\s|_.)*", cell.number_format.split(";")[3])):
                         harmless.append(row)
                     else:
                         fmt.append(row)
@@ -717,6 +727,9 @@ def aggregate_tables(sheet, cached, expected, group):
                     matrix[(label, metric)] = detected
                 if cell.data_type == "f":
                     formula_cells.append(f"{cell.coordinate} {cell.value}")
+        # A transaction list repeats group labels instead of summarizing them.
+        if len(row_names) > len(expected) and len(set(row_names)) < len(row_names):
+            continue
         matches, total, differences = compare_summary(matrix, expected)
         if (matches, bool(formula_cells), len(matrix)) > (best[0], best[4], best[1]):
             end = get_column_letter(max(headings.values()))
@@ -841,6 +854,8 @@ def pivot_checks(sheet, cached, group, expected, detail):
                           if group == "Line" else "Correct the PivotTable grouping or value-field aggregation.")
         if not count or matches != count or differences:
             issues.append(f"The saved PivotTable matches {matches} of {count} expected summary values.")
+            if differences:
+                issues.append(differences[0] + ".")
         if not fills_blanks and any(value == 0 and (label, metric) not in matrix
                                    for label, metrics in expected.items() for metric, value in metrics.items()):
             issues.append('In PivotTable Options, set “For empty cells show” to 0 where zero counts or totals are expected.')
@@ -862,6 +877,20 @@ def chart_type_ok(chart, group):
     return (len(layers) == 2 and any(type(layer).__name__ == "LineChart" for layer in layers)
             and any(type(layer).__name__ == "BarChart" and layer.type == "col"
                     and layer.grouping in {"clustered", None} for layer in layers))
+
+
+def reference_within(reference, summary_address):
+    sheet, separator, cells = reference.rpartition("!")
+    summary_sheet, _, summary_cells = summary_address.rpartition("!")
+    if not separator or sheet.strip("'").replace("''", "'") != summary_sheet:
+        return False
+    try:
+        left, top, right, bottom = range_boundaries(cells)
+        summary_left, summary_top, summary_right, summary_bottom = range_boundaries(summary_cells)
+    except ValueError:
+        return False
+    return (None not in (left, top, right, bottom) and summary_left <= left <= right <= summary_right
+            and summary_top <= top <= bottom <= summary_bottom)
 
 
 def chart_candidate_items(cached, detail, group, expected, sheet, chart):
@@ -908,8 +937,8 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     # plots the complete summary range with the right categories and series.
     expected_positions = {(label, metric) for label, metrics in expected.items() for metric in metrics}
     follows_summary = bool(address and expected_positions == matrix.keys() and all(
-        number_ref and similar(number_ref.rsplit("!", 1)[0].strip("'"), location)
-        for _, _, _, _, _, number_ref in data))
+        reference_within(category_ref, address) and reference_within(number_ref, address)
+        for _, _, _, _, category_ref, number_ref in data))
     correct_data = correct_data or follows_summary
     chart_issues = []
     significant = line_axis_wrong
