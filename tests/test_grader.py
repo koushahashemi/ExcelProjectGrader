@@ -166,8 +166,8 @@ class TestGrader(unittest.TestCase):
             outcome = grade(path)
             self.assertNotIn("error", outcome, outcome)
             self.assertEqual([item["score"] for item in outcome["items"][:13]], [1]*4 + [2]*9)
-            self.assertEqual([item["score"] for item in outcome["items"][13:17]], [1, 2, 2, 0])
-            self.assertEqual(outcome["total"], 27)
+            self.assertEqual([item["score"] for item in outcome["items"][13:17]], [2, 2, 2, 0])
+            self.assertEqual(outcome["total"], 28)
 
     def test_line_combo_and_pivot(self):
         with TemporaryDirectory() as root:
@@ -217,8 +217,10 @@ class TestGrader(unittest.TestCase):
             book.save(path)
             outcome = grade(path)
             self.assertNotIn("error", outcome, outcome)
-            for index in (16, 18, 19, 22, 23):
+            for index in (13, 17, 18, 19, 21, 22, 23):
                 self.assertEqual(outcome["items"][index]["score"], 2, outcome["items"][index])
+            self.assertEqual(outcome["items"][16]["score"], 1)
+            self.assertIn("instead of the main Detail data", outcome["items"][16]["feedback"])
 
             book = load_workbook(BytesIO(path.read_bytes()))
             bar_sheet = book["Bar Chart"]

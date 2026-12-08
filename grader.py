@@ -15,7 +15,7 @@ from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.9.4"
+VERSION = "1.9.5"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
@@ -686,7 +686,7 @@ def chart_matrix(series, expected, group, *, blanks_as_zero=False):
 
 def aggregate_tables(sheet, cached, expected, group):
     metrics = {field for bucket in expected.values() for field in bucket}
-    best = (0, 0, [], "", False, [])
+    best = (0, 0, [], "", False)
     if not hasattr(sheet, "_cells") or not metrics:
         return best
     pivot_bounds = [range_boundaries(p.location.ref) for p in sheet._pivots if p.location and p.location.ref]
@@ -701,11 +701,14 @@ def aggregate_tables(sheet, cached, expected, group):
         if not generic_year and header not in {"Bar": {"region"}, "Line": {"year", "orderyear", "orderdate", "salesyear", "years"},
                                               "Combo": {"orderpriority", "priority"}}[group]:
             continue
-        bounds = next((box for box in table_bounds if box[:2] == (col, row)), None)
+        bounds = next((box for box in table_bounds if box[1] == row and box[0] <= col <= box[2]), None)
+        left = bounds[0] if bounds else col
         right = bounds[2] if bounds else min(col+12, sheet.max_column)
         bottom = bounds[3] if bounds else min(row + len(expected) + 4, sheet.max_row)
         headings = {}
-        for column in range(col+1, right+1):
+        for column in range(left if bounds else col+1, right+1):
+            if column == col:
+                continue
             heading = sheet.cell(row, column).value
             if not bounds and (heading is None or any(box[:2] == (column, row) for box in table_bounds)):
                 break
@@ -714,28 +717,92 @@ def aggregate_tables(sheet, cached, expected, group):
                 headings[metric] = column
         if not headings:
             continue
-        matrix, formula_cells, row_names = {}, [], []
+        matrix, row_names = {}, []
         for index in range(row+1, bottom+1):
             label = category_key(cached.cell(index, col).value, group)
             if label in ("", "total", "grandtotal"):
                 break
             row_names.append(label)
             for metric, column in headings.items():
-                cell = sheet.cell(index, column)
                 detected = cached.cell(index, column).value
                 if numeric(detected):
                     matrix[(label, metric)] = detected
-                if cell.data_type == "f":
-                    formula_cells.append(f"{cell.coordinate} {cell.value}")
         # A transaction list repeats group labels instead of summarizing them.
         if len(row_names) > len(expected) and len(set(row_names)) < len(row_names):
             continue
         matches, total, differences = compare_summary(matrix, expected)
-        if (matches, bool(formula_cells), len(matrix)) > (best[0], best[4], best[1]):
-            end = get_column_letter(max(headings.values()))
-            best = (matches, len(matrix), differences, f"{sheet.title}!{get_column_letter(col)}{row}:{end}{row+len(row_names)}",
-                    bool(formula_cells), formula_cells)
+        if (matches, -len(differences), len(matrix)) > (best[0], -len(best[2]), best[1]) or (matrix and not best[3]):
+            end = get_column_letter(max(col, *headings.values()))
+            best = (matches, len(matrix), differences, f"{sheet.title}!{get_column_letter(left)}{row}:{end}{row+len(row_names)}", False)
+    for pivot in sheet._pivots:
+        source = pivot.cache.cacheSource.worksheetSource if pivot.cache and pivot.cache.cacheSource else None
+        ref = local_pivot_ref(source, sheet)
+        if not ref or any(overlaps(range_boundaries(ref), bounds) for bounds in pivot_bounds):
+            continue
+        matrix = summarize_pivot_source(cached, ref, group)
+        if matrix:
+            matches, _, differences = compare_summary(matrix, expected)
+            if not best[3] or (matches, -len(differences)) > (best[0], -len(best[2])):
+                best = (matches, len(matrix), differences, f"{sheet.title}!{ref}", True)
     return best
+
+
+def local_pivot_ref(source, sheet):
+    if source is None:
+        return None
+    if source.name:
+        table = next((table for table in sheet.tables.values() if key(table.name) == key(source.name)), None)
+        if table:
+            return table.ref
+        defined = sheet.defined_names.get(source.name) or sheet.parent.defined_names.get(source.name)
+        if defined and defined.type == "RANGE":
+            destinations = list(defined.destinations)
+            if len(destinations) == 1 and destinations[0][0] == sheet.title:
+                return destinations[0][1]
+    return source.ref if similar(source.sheet, sheet.title) else None
+
+
+def overlaps(first, second):
+    left, top, right, bottom = first
+    other_left, other_top, other_right, other_bottom = second
+    return ((left or 1) <= other_right and other_left <= (right or 16384)
+            and (top or 1) <= other_bottom and other_top <= (bottom or 1048576))
+
+
+def summarize_pivot_source(sheet, ref, group):
+    left, top, right, bottom = range_boundaries(ref)
+    left, top, right, bottom = left or 1, top or 1, right or 16384, bottom or 1048576
+    _, category, fields = CHARTS[group]
+    category_names = {"Bar": {"region"}, "Line": {"orderdate", "year", "years", "orderyear"},
+                      "Combo": {"orderpriority", "priority"}}[group]
+    headers = {cell.column: key(cell.value) for cell in sheet._cells.values()
+               if cell.row == top and left <= cell.column <= right and cell.value is not None}
+    category_col = next((col for col, name in headers.items() if name in category_names), None)
+    value_cols = {metric: col for col, name in headers.items() if (metric := metric_label(name, fields))}
+    if not category_col or value_cols.keys() != set(fields):
+        return {}
+    buckets = defaultdict(list)
+    for cell in list(sheet._cells.values()):
+        if cell.column != category_col or not top < cell.row <= bottom or cell.value is None:
+            continue
+        label = category_key(cell.value, group)
+        if label in {"", "total", "grandtotal"}:
+            continue
+        if group == "Line":
+            order_date = day(cell.value, sheet.parent.epoch) if headers[category_col] == key(category) else None
+            year = str(order_date.year) if order_date else label
+            channel = key(sheet.cell(cell.row, value_cols["Sales Channel"]).value)
+            if channel and re.fullmatch(r"[1-9]\d{3}", year):
+                buckets[(year, channel)].append(1)
+        else:
+            for metric, col in value_cols.items():
+                value = sheet.cell(cell.row, col).value
+                buckets[(label, metric)].append(value.days if isinstance(value, timedelta) else value)
+    if group == "Line":
+        return {(year, channel): len(buckets.get((year, channel), ()))
+                for year in {year for year, _ in buckets} for channel in {channel for _, channel in buckets}}
+    return {position: (sum(values) / len(values) if group == "Combo" and position[1] == "Days to Fulfil" else sum(values))
+            for position, values in buckets.items() if all(numeric(value) for value in values)}
 
 
 def pivot_source_kind(source, chart_sheet, detail):
@@ -748,15 +815,12 @@ def pivot_source_kind(source, chart_sheet, detail):
         left, top, right, bottom = range_boundaries(source.ref)
         if None not in (left, top, right, bottom) and top == detail.header and bottom > top:
             return "main transaction range", ""
-    local_table = next((table for table in getattr(chart_sheet, "tables", {}).values()
-                        if name and key(table.name) == name), None)
-    ref = local_table.ref if local_table else source.ref if similar(source.sheet, chart_sheet.title) else None
+    ref = local_pivot_ref(source, chart_sheet)
     if ref:
         left, top, right, bottom = range_boundaries(ref)
         left, top, right, bottom = left or 1, top or 1, right or 16384, bottom or 1048576
         for output in chart_sheet._pivots:
-            pl, pt, pr, pb = range_boundaries(output.location.ref)
-            if left <= pr and pl <= right and top <= pb and pt <= bottom:
+            if overlaps((left, top, right, bottom), range_boundaries(output.location.ref)):
                 return "", f"The source range {chart_sheet.title}!{ref} includes PivotTable output and cannot reliably refresh."
         cells = [cell for cell in chart_sheet._cells.values()
                  if top <= cell.row <= bottom and left <= cell.column <= right and cell.value is not None]
@@ -766,7 +830,7 @@ def pivot_source_kind(source, chart_sheet, detail):
     return "", "The PivotTable source could not be verified."
 
 
-def pivot_checks(sheet, cached, group, expected, detail):
+def pivot_checks(sheet, cached, group, expected, detail, local_summary=""):
     if not sheet or not getattr(sheet, "_pivots", []):
         return 0, "No PivotTable on the chart worksheet", "", "Create a PivotTable on the chart worksheet."
     best = (0, "", "", "")
@@ -776,6 +840,7 @@ def pivot_checks(sheet, cached, group, expected, detail):
         source = cache.cacheSource.worksheetSource if cache and cache.cacheSource else None
         source_text = (source.name or f"{source.sheet}!{source.ref}") if source else "Unknown"
         source_kind, source_issue = pivot_source_kind(source, sheet, detail)
+        bypasses_summary = bool(local_summary and source_kind.startswith("main transaction"))
         values = [(fields[f.fld] if 0 <= f.fld < len(fields) else f.fld, f.subtotal, f.numFmtId)
                   for f in (pivot.dataFields or [])]
         location = pivot.location.ref
@@ -788,9 +853,14 @@ def pivot_checks(sheet, cached, group, expected, detail):
         rows = [fields[f.x] for f in (pivot.rowFields or []) if 0 <= f.x < len(fields)]
         columns = [fields[f.x] for f in (pivot.colFields or []) if 0 <= f.x < len(fields)]
         grouping = {"Bar": ("region",), "Combo": ("orderpriority",), "Line": ("saleschannel",)}[group]
-        settings = settings and all(any(key(f) == name or (group == "Combo" and key(f) == "priority")
-                                        for f in rows + columns) for name in grouping)
+        grouped = all(any(key(f) == name or (group == "Combo" and key(f) == "priority")
+                          for f in rows + columns) for name in grouping)
+        settings = settings and grouped
         if group == "Line":
+            # A PivotTable over a pre-aggregated year-by-channel summary sums the saved counts.
+            summed_channels = {metric_label(name, metric_names) for name, op, _ in values if op == "sum"}
+            if local_summary and source_kind == "transaction copy on the chart worksheet" and metric_names:
+                settings = settings or metric_names <= summed_channels
             grouped_date = any(getattr(f, "fieldGroup", None) is not None
                                and getattr(getattr(f.fieldGroup, "rangePr", None), "groupBy", None) == "years"
                                for f in cache.cacheFields) if cache else False
@@ -841,7 +911,7 @@ def pivot_checks(sheet, cached, group, expected, detail):
                 displayed = [cell for cell in sheet._cells.values()
                              if top < cell.row <= bottom and left < cell.column <= right and numeric(cell.value)]
                 formats = bool(displayed) and all(currency(cell.number_format) for cell in displayed)
-        score = 2 if source_kind and settings and count and matches == count and not differences and formats else 1
+        score = 2 if source_kind and not bypasses_summary and settings and count and matches == count and not differences and formats else 1
         evidence = f"{sheet.title}!{location} · {pivot.name}; source {source_text} ({source_kind or 'unverified source'}); rows {rows}; columns {columns}; value settings {values}; {matches}/{count} expected values matched"
         if differences:
             evidence += "\n" + "\n".join(differences[:12])
@@ -849,6 +919,8 @@ def pivot_checks(sheet, cached, group, expected, detail):
         issues = []
         if source_issue:
             issues.append(source_issue + " Use DetailTable or a copied transaction range instead.")
+        if bypasses_summary:
+            issues.append(f"Use the aggregation range on this worksheet ({local_summary}) as the PivotTable source instead of the main Detail data.")
         if not settings:
             issues.append("Group by year and sales channel and count orders in the PivotTable."
                           if group == "Line" else "Correct the PivotTable grouping or value-field aggregation.")
@@ -907,28 +979,24 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     chart_refs = "\n".join(f"{kind}: {label!s} · categories {categories or '(embedded)'} · values {values or '(embedded)'}"
                            for kind, label, _, _, categories, values in data)
     table = (aggregate_tables(sheet, cached[sheet.title], expected, group)
-             if sheet is not None and hasattr(sheet, "_cells") else (0, 0, [], "", False, []))
-    table_matches, _, table_diffs, address, formulas, examples = table
+             if sheet is not None and hasattr(sheet, "_cells") else (0, 0, [], "", False))
+    table_matches, _, table_diffs, address, source_rows = table
     full_table = bool(expected_count and table_matches == expected_count and not table_diffs)
     labels = [[category_key(value, group) for value in categories if value is not None]
               for _, _, categories, _, _, _ in data]
     line_axis_wrong = group == "Line" and any(
         not re.fullmatch(r"[1-9]\d{3}", label) for series in labels for label in series)
     line_sorted = not line_axis_wrong and (group != "Line" or all(series == sorted(series) for series in labels))
-    aggregation = 2 if full_table and formulas and line_sorted else 1 if table_matches or matches or formulas else 0
+    aggregation = 2 if full_table else 1 if address or matches else 0
     issues = []
     if not address:
-        issues.append(f"Could not identify a separate {group.lower()} summary table on {location}.")
+        issues.append(f"Could not identify a {group.lower()} summary or usable local PivotTable source on {location}.")
     elif not full_table:
         details = f" {table_diffs[0]}." if table_diffs else ""
         issues.append(f"Only {table_matches} of {expected_count} expected summary values match DetailTable.{details}")
-    if address and not formulas:
-        issues.append(f"No aggregation formulas were found in {address}.")
-    if group == "Line" and not line_axis_wrong and not line_sorted:
-        issues.append("Sort the years in ascending order in the plotted source data.")
-    yield rubric_item(index, aggregation, address or location, f"Formula-based {group.lower()} summary of DetailTable (task 11)",
-                      f"{table_matches}/{expected_count} summary cells matched; {matches}/{expected_count} plotted cells matched; chronological order: {line_sorted}\n"
-                      + "\n".join(examples[:12] + table_diffs[:12]),
+    evidence_kind = "Totals calculated from the local PivotTable source" if source_rows else "Saved summary values"
+    yield rubric_item(index, aggregation, address or location, f"Local {group.lower()} aggregation of DetailTable (task 11)",
+                      f"{evidence_kind}: {table_matches}/{expected_count} matched\n" + "\n".join(table_diffs[:12]),
                       " ".join(issues),
                       "The workbook cannot prove whether the student used filters or copied the data as instructed.")
     correct_type = bool(chart and chart_type_ok(chart, group))
@@ -936,10 +1004,10 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     # An upstream arithmetic mistake belongs to aggregation when the chart faithfully
     # plots the complete summary range with the right categories and series.
     expected_positions = {(label, metric) for label, metrics in expected.items() for metric in metrics}
-    follows_summary = bool(address and expected_positions == matrix.keys() and all(
+    follows_summary = bool(address and not source_rows and expected_positions == matrix.keys() and all(
         reference_within(category_ref, address) and reference_within(number_ref, address)
         for _, _, _, _, category_ref, number_ref in data))
-    correct_data = correct_data or follows_summary
+    correct_data = (correct_data or follows_summary) and line_sorted
     chart_issues = []
     significant = line_axis_wrong
     grand_total = group == "Bar" and any(label in {"grandtotal", "total"} for label, _ in matrix)
@@ -952,6 +1020,8 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
             found = list(dict.fromkeys(str(value) for _, _, cats, _, _, _ in data for value in cats
                                       if value is not None and not re.fullmatch(r"[1-9]\d{3}", category_key(value, group))))
             chart_issues.append(f"Use years on the horizontal axis and separate lines for sales channels. Found {', '.join(found[:5])} on the horizontal axis.")
+        elif not line_sorted:
+            chart_issues.append("Sort the years in ascending order in the plotted source data.")
         if grand_total:
             correct_data = False
             chart_issues.append("Exclude the Grand Total row from the chart.")
@@ -1009,7 +1079,9 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
                       ("Correct the following: " + "; ".join(title_issues) + "." if title_issues else "")
                       if chart else "Add the chart and its required labels.",
                       "Visual readability may need instructor review." if chart else "")
-    pivot_score, pivot_evidence, review, pivot_feedback = pivot_checks(sheet, cached[sheet.title] if sheet else None, group, expected, detail)
+    pivot_score, pivot_evidence, review, pivot_feedback = pivot_checks(
+        sheet, cached[sheet.title] if sheet else None, group, expected, detail, address if full_table else ""
+    )
     yield rubric_item(index+3, pivot_score, location, "PivotTable mirrors the source summary with appropriate value settings (task 12)",
                       pivot_evidence, pivot_feedback, review)
 
