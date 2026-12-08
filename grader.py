@@ -15,7 +15,7 @@ from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
@@ -149,8 +149,9 @@ def dependencies(formula, row, columns):
         (f"{{{name}}}" for name in columns if key(name) == key(m[1] or m[2])), m[0]), formula, flags=re.I)
     formula = re.sub(r"(?<![\w\[\]])\[([^\[\]]+)\](?![\]:])", structured, formula)
     by_column = {get_column_letter(col): name for name, col in columns.items()}
-    formula = re.sub(r"(?<![\w}])\$?([A-Z]{1,3})\$?(\d+)(?!\w)",
-                     lambda m: f"{{{by_column[m[1].upper()]}}}" if int(m[2]) == row
+    qualified_range = r"(?:'(?:[^']|'')+'|[\w.]+)!\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?"
+    formula = re.sub(qualified_range + r"|(?<![\w}])\$?([A-Z]{1,3})\$?(\d+)(?!\w)",
+                     lambda m: f"{{{by_column[m[1].upper()]}}}" if m[1] and int(m[2]) == row
                      and m[1].upper() in by_column else m[0], formula, flags=re.I)
     return formula
 
@@ -642,21 +643,28 @@ def compare_summary(rows, expected):
     return matches, len(expected_cells), mismatches
 
 
-def chart_matrix(series, expected, group):
+def chart_matrix(series, expected, group, *, blanks_as_zero=False):
     matrix, captured, unresolved = {}, 0, 0
     metrics = {field for bucket in expected.values() for field in bucket}
-    for _, label, categories, numbers, _, _ in series:
+    for _, label, categories, numbers, _, number_ref in series:
         metric = metric_label(label, metrics)
         if metric is None:
             unresolved += 1
             continue
-        for category, number in zip(categories, numbers):
-            if category is not None and number is not None:
+        for index, category in enumerate(categories):
+            number = numbers[index] if index < len(numbers) else None
+            if category is None:
+                continue
+            category = category_key(category, group)
+            if (blanks_as_zero and (numbers or number_ref) and number in (None, "")
+                    and expected.get(category, {}).get(metric) == 0):
+                number = 0
+            if number is not None:
                 try:
                     number = float(number)
                 except (TypeError, ValueError):
                     continue
-                matrix[(category_key(category, group), metric)] = number
+                matrix[(category, metric)] = number
                 captured += 1
     return matrix, captured, unresolved
 
@@ -859,7 +867,9 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
     index = 13 + group_index * 4
     location = sheet.title if sheet is not None else target
     data = list(series_data(chart, cached)) if chart else []
-    matrix, captured, unresolved = chart_matrix(data, expected, group)
+    matrix, captured, unresolved = chart_matrix(
+        data, expected, group, blanks_as_zero=bool(chart and chart.display_blanks == "zero")
+    )
     matches, count, differences = compare_summary(matrix, expected)
     chart_refs = "\n".join(f"{kind}: {label!s} · categories {categories or '(embedded)'} · values {values or '(embedded)'}"
                            for kind, label, _, _, categories, values in data)

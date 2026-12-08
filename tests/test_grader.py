@@ -14,7 +14,7 @@ from openpyxl.pivot.cache import CacheDefinition, CacheField, CacheSource, Works
 from openpyxl.pivot.table import DataField, Location, RowColField, TableDefinition
 from openpyxl.worksheet.table import Table
 
-from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, compare_summary, formula_matches, grade, load_pair, series_data
+from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, chart_matrix, compare_summary, formula_matches, grade, load_pair, series_data
 from reports import benchmark, export_report, html_report
 
 
@@ -58,6 +58,18 @@ def submission(path):
 
 
 class TestGrader(unittest.TestCase):
+    def test_chart_can_display_a_blank_as_an_expected_zero(self):
+        expected = {"2024": {"Online": 4}, "2025": {"Online": 0}, "2026": {"Online": 2}}
+        series = [("LineChart", "Online", [2024, 2025, 2026], [4, None, None], "years", "orders")]
+        points, _, _ = chart_matrix(series, expected, "Line", blanks_as_zero=True)
+        self.assertEqual({("2024", "Online"): 4, ("2025", "Online"): 0}, points)
+        points, _, _ = chart_matrix(series, expected, "Line")
+        self.assertEqual({("2024", "Online"): 4}, points)
+
+    def test_iso_lookup_keeps_qualified_range_when_it_starts_on_the_formula_row(self):
+        formula = "=VLOOKUP(B2, CountryCodes!$A$2:$C$243, 3, 0)"
+        self.assertTrue(formula_matches(formula, "ISO Codes", 2, {"Region": 1, "Country": 2, "ISO Codes": 3}))
+
     def test_missing_summary_point_does_not_count_as_zero(self):
         expected = {"2026": {"Online": 4, "Retail": 0}}
         points = {("2026", "Online"): 4}
