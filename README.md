@@ -12,7 +12,7 @@ From a source checkout, install Python 3.12 including Tcl/Tk and the Python laun
 
 ## Grading
 
-Drop .xlsx or .xlsm workbooks into the window, select individual or multiple files, or choose a folder. Select a submission to see rubric scores and feedback. Select a rubric item for technical evidence. Double-click the filename to open the original workbook. Right-click a submission for **Open file**, **Remove from list**, or **Regrade**. Regrading replaces that row’s result and clears its previous similarity matches. Grading reads the workbooks without launching Excel, executing macros, updating external links, or saving changes to submissions.
+Drop .xlsx or .xlsm workbooks into the window, select individual or multiple files, or choose a folder. Strict Open XML .xlsx workbooks are supported. Select a submission to see rubric scores and feedback. Select a rubric item for technical evidence. Double-click the filename to open the original workbook. Right-click a submission for **Open file**, **Open file location**, **Remove from list**, or **Regrade**. Regrading replaces that row’s result and clears its previous similarity matches. Grading reads the workbooks without launching Excel, executing macros, updating external links, or saving changes to submissions.
 
 Export the class grade table as CSV. Save the student feedback separately as text. HTML, text and JSON instructor reports include technical evidence and may contain student data or local file paths.
 

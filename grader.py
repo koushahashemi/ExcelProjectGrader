@@ -1,26 +1,28 @@
 """Read saved Excel workbooks without launching Excel or executing formulas."""
 from collections import Counter, defaultdict
 from datetime import date, timedelta
+from decimal import Decimal
 import csv
 from difflib import SequenceMatcher
+from io import BytesIO
 import math
 from pathlib import Path
 import re
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries, get_column_letter
 from openpyxl.utils.datetime import from_excel
 from openpyxl.styles.numbers import is_date_format
 
-VERSION = "1.8.1"
+VERSION = "1.9"
 WORKBOOK_SUFFIXES = {".xlsx", ".xlsm"}
 TITLE = "Excel Project Grader"
 COURSE = "BSYS-1000 · Individual Project (Excel) · Fall 2026"
 SETUP = ("CountryCodes import", "Hide Parameters", "Unique countries", "Adjacent dates")
 FORMAT = ("Column widths", "Data types", "Excel Table Creation")
 INITIAL_TYPE_COLUMNS = {"Region", "Country", "Item Type", "Sales Channel", "Order Priority",
-                        "Order Date", "Order ID", "Ship Date", "Units Sold", "Unit Price", "Unit Cost"}
+                        "Order Date", "Order ID", "Ship Date", "Units Sold", "Unit Price", "Unit Cost", "ISO Codes"}
 FORMULAS = ("Total Revenue", "Total Cost", "Total Profit", "Days to Fulfil", "Order Status", "ISO Codes")
 GROUPS = ("Bar", "Line", "Combo")
 RUBRIC = [(name, 1) for name in SETUP] + [(name, 2) for name in FORMAT + FORMULAS]
@@ -189,14 +191,71 @@ def formula_matches(formula, name, row, columns):
     return bool(re.fullmatch(vlookup + "|" + xlookup, body))
 
 
+STRICT_OOXML = b"http://purl.oclc.org/ooxml/"
+TRANSITIONAL_OOXML = b"http://schemas.openxmlformats.org/"
+XML_MARKUP = re.compile(rb'<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>', re.DOTALL)
+XML_ATTRIBUTE = re.compile(rb"""([\w:.-]+)(\s*=\s*)(["'])(.*?)\3""", re.DOTALL)
+DRAWING_PERCENT = re.compile(
+    rb"""(<(?:[\w.-]+:)?(?:alpha|alphaMod|alphaOff|lum|lumMod|lumOff|sat|satMod|satOff|shade|tint)\s+val\s*=\s*|\sbaseline\s*=\s*)(["'])([+-]?\d+(?:\.\d+)?)%\2"""
+)
+
+
+def normalize_strict_xml(xml, *, relationships=False, chart=False):
+    """Translate Strict namespaces while preserving cell text, formulas and other attributes."""
+    def replace_attribute(match):
+        name, equals, quote, value = match.groups()
+        if name == b"xmlns" or name.startswith(b"xmlns:") or (relationships and name == b"Type"):
+            if value.startswith(STRICT_OOXML):
+                value = TRANSITIONAL_OOXML + value[len(STRICT_OOXML):]
+                value = value.replace(b"/officeDocument/", b"/officeDocument/2006/", 1)
+                value = value.replace(b"/spreadsheetml/", b"/spreadsheetml/2006/", 1)
+                value = value.replace(b"/drawingml/", b"/drawingml/2006/", 1)
+        return name + equals + quote + value + quote
+
+    def replace_tag(match):
+        tag = match[0]
+        if tag.startswith((b"<!", b"<?")):
+            return tag
+        if chart:
+            # openpyxl expects thousandths of a percent for these DrawingML attributes.
+            tag = DRAWING_PERCENT.sub(
+                lambda match: match[1] + match[2]
+                + str(round(Decimal(match[3].decode()) * 1000)).encode() + match[2],
+                tag,
+            )
+        return XML_ATTRIBUTE.sub(replace_attribute, tag)
+
+    return XML_MARKUP.sub(replace_tag, xml)
+
+
+def workbook_input(archive, path):
+    workbook_xml = archive.read("xl/workbook.xml") if "xl/workbook.xml" in archive.namelist() else b""
+    if STRICT_OOXML + b"spreadsheetml/main" not in workbook_xml:
+        return path
+    converted = BytesIO()
+    with ZipFile(converted, "w", compression=ZIP_DEFLATED) as output:
+        for entry in archive.infolist():
+            data = archive.read(entry)
+            if entry.filename.endswith((".xml", ".rels")) and STRICT_OOXML in data:
+                data = normalize_strict_xml(
+                    data,
+                    relationships=entry.filename.endswith(".rels"),
+                    chart=entry.filename.startswith("xl/charts/") and entry.filename.endswith(".xml"),
+                )
+            output.writestr(entry.filename, data)
+    converted.seek(0)
+    return converted
+
+
 def load_pair(path):
     # Inspect the ZIP directory before decoding the workbook. No external links or macros are loaded.
     with ZipFile(path) as archive:
         if sum(entry.file_size for entry in archive.infolist()) > 150_000_000:
             raise ValueError("Workbook exceeds the grader's 150 MB expanded size limit.")
-    book = load_workbook(path, keep_links=False)
+        source = workbook_input(archive, path)
+    book = load_workbook(source, keep_links=False)
     try:
-        values = load_workbook(path, data_only=True, keep_links=False)
+        values = load_workbook(source, data_only=True, keep_links=False)
     except Exception:
         book.close()
         raise
@@ -339,6 +398,8 @@ def format_items(detail):
         invalid = []
         for cell, value in samples[1:]:
             valid = value is not None and format_ok(cell, name, value)
+            if name == "ISO Codes":
+                valid = (isinstance(value, str) or (value is None and cell.data_type == "f")) and format_ok(cell, name, value)
             if name in {"Order ID", "Units Sold", "Unit Price", "Unit Cost"}:
                 valid = valid and numeric(value)
             if name in {"Order Date", "Ship Date"}:
@@ -361,9 +422,9 @@ def format_items(detail):
                     "Widen these columns on " + sheet.title + ": " + "; ".join(narrow) + "." if narrow else
                     "" if detail.rows else "No transaction rows were available to check column widths.",
                     "Excel rendering depends on fonts and display settings. Widths are estimated from saved column settings."),
-        rubric_item(5, bands(mistyped) if detail.rows else 0, sheet.title, "Appropriate data types for the initial transaction columns (task 1)",
+        rubric_item(5, bands(mistyped) if detail.rows else 0, sheet.title, "Appropriate transaction data types, including ISO Codes",
                     "; ".join(f"{name}: {', '.join(cells[:6])}" for name, cells in mistyped.items())
-                    or "No initial-column type problems detected",
+                    or "No data type problems detected",
                     "Incorrect data types or formats: " + ", ".join(mistyped) + "." if mistyped else
                     "" if detail.rows else "No transaction rows were available to check data types."),
         rubric_item(6, 2 if proper else 1 if table else 0, sheet.title, "DetailTable covers the transaction data (task 2)",
@@ -389,12 +450,13 @@ def formula_items(detail):
                 seen_required += 1
             matched = formula_matches(formula, name, row, detail.columns)
             cache_correct = value is not None and expected is not None and equal(value, expected)
-            if formula and required and ((matched and (value is None or expected is None or cache_correct))
+            iso_numeric = name == "ISO Codes" and numeric(value)
+            if formula and required and ((matched and (value is None or expected is None or cache_correct or iso_numeric))
                                          or (cache_correct and name not in {"Order Status", "ISO Codes"})):
                 good.append(row)
                 if not matched or expected is None:
                     uncertain.append(row)
-                if not format_ok(cell, name, value):
+                if name != "ISO Codes" and not format_ok(cell, name, value):
                     # Numeric formats leave text unchanged unless they provide a
                     # custom text section that overrides its normal display.
                     if name == "Order Status" and cache_correct and isinstance(value, str) and (
@@ -429,7 +491,6 @@ def formula_items(detail):
             target = {
                 "Days to Fulfil": "General or Number without scientific notation",
                 "Order Status": "Text or General",
-                "ISO Codes": "Text or General",
             }.get(name, "Accounting or Currency")
             issues.append(f"Use {target} in {detail.location(name, fmt)}.")
         if position_issue:
@@ -596,27 +657,37 @@ def aggregate_tables(sheet, cached, expected, group):
     if not hasattr(sheet, "_cells") or not metrics:
         return best
     pivot_bounds = [range_boundaries(p.location.ref) for p in sheet._pivots if p.location and p.location.ref]
+    table_bounds = [range_boundaries(table.ref) for table in sheet.tables.values()]
     cells = sorted((cell.row, cell.column, cell.value) for cell in sheet._cells.values() if isinstance(cell.value, str))
     for row, col, value in cells:
         if any(l <= col <= r and t <= row <= b for l, t, r, b in pivot_bounds):
             continue
-        if key(value) not in {"Bar": {"region"}, "Line": {"year", "orderyear", "orderdate", "salesyear", "years"},
-                              "Combo": {"orderpriority", "priority"}}[group]:
+        header = key(value)
+        generic_year = (group == "Line" and re.fullmatch(r"column\d+", header)
+                        and re.fullmatch(r"[1-9]\d{3}", category_key(cached.cell(row+1, col).value, group)))
+        if not generic_year and header not in {"Bar": {"region"}, "Line": {"year", "orderyear", "orderdate", "salesyear", "years"},
+                                              "Combo": {"orderpriority", "priority"}}[group]:
             continue
+        bounds = next((box for box in table_bounds if box[:2] == (col, row)), None)
+        right = bounds[2] if bounds else min(col+12, sheet.max_column)
+        bottom = bounds[3] if bounds else min(row + len(expected) + 4, sheet.max_row)
         headings = {}
-        for column in range(col+1, min(col+12, sheet.max_column)+1):
-            metric = metric_label(sheet.cell(row, column).value, metrics)
-            if metric:
-                headings[column] = metric
+        for column in range(col+1, right+1):
+            heading = sheet.cell(row, column).value
+            if not bounds and (heading is None or any(box[:2] == (column, row) for box in table_bounds)):
+                break
+            metric = metric_label(heading, metrics)
+            if metric and metric not in headings:
+                headings[metric] = column
         if not headings:
             continue
         matrix, formula_cells, row_names = {}, [], []
-        for index in range(row+1, min(row + len(expected) + 4, sheet.max_row)+1):
+        for index in range(row+1, bottom+1):
             label = category_key(cached.cell(index, col).value, group)
             if label in ("", "total", "grandtotal"):
                 break
             row_names.append(label)
-            for column, metric in headings.items():
+            for metric, column in headings.items():
                 cell = sheet.cell(index, column)
                 detected = cached.cell(index, column).value
                 if numeric(detected):
@@ -625,7 +696,7 @@ def aggregate_tables(sheet, cached, expected, group):
                     formula_cells.append(f"{cell.coordinate} {cell.value}")
         matches, total, differences = compare_summary(matrix, expected)
         if (matches, bool(formula_cells), len(matrix)) > (best[0], best[4], best[1]):
-            end = get_column_letter(max(headings))
+            end = get_column_letter(max(headings.values()))
             best = (matches, len(matrix), differences, f"{sheet.title}!{get_column_letter(col)}{row}:{end}{row+len(row_names)}",
                     bool(formula_cells), formula_cells)
     return best
@@ -736,7 +807,8 @@ def pivot_checks(sheet, cached, group, expected, detail):
         if source_issue:
             issues.append(source_issue + " Use DetailTable or a copied transaction range instead.")
         if not settings:
-            issues.append("Correct the PivotTable grouping or value-field aggregation.")
+            issues.append("Group by year and sales channel and count orders in the PivotTable."
+                          if group == "Line" else "Correct the PivotTable grouping or value-field aggregation.")
         if not count or matches != count or differences:
             issues.append(f"The saved PivotTable matches {matches} of {count} expected summary values.")
         if not formats:
@@ -841,8 +913,9 @@ def chart_candidate_items(cached, detail, group, expected, sheet, chart):
             if correct_type and not secondary:
                 chart_issues.append("Put the Average Days to Fulfil line on a secondary vertical axis.")
             correct_data = correct_data and correct_layers and not (extra or repeated) and secondary
+        extras_explained = grand_total or (group == "Combo" and bool(extra or repeated))
         if not correct_data and not line_axis_wrong and (matches != count or unresolved or
-                                                        (differences and not grand_total)):
+                                                        (differences and not extras_explained)):
             chart_issues.append(f"The plotted series or values differ from the required data ({matches}/{count} values match).")
         if not chart.legend:
             chart_issues.append("Add a chart legend.")
@@ -892,7 +965,11 @@ def chart_items(book, cached, detail):
             for chart in sheet._charts:
                 right_title = similar(chart_title(chart.title), title)
                 other_title = any(similar(chart_title(chart.title), name) for name in other_titles)
-                if id(chart) in used or other_title or (other_sheet and not right_title):
+                own_chart = named and chart_type_ok(chart, group)
+                belongs_to_sheet = any(similar(sheet.title, f"{other} Chart") and chart_type_ok(chart, other)
+                                       for other in GROUPS if other != group)
+                if id(chart) in used or belongs_to_sheet or (not own_chart and
+                        (other_title or (other_sheet and not right_title))):
                     continue
                 matching_series = chart_type_ok(chart, group) and any(
                     metric_label(label, metrics) for _, label, *_ in series_data(chart, cached))

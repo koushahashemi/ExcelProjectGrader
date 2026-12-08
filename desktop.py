@@ -98,6 +98,7 @@ class App:
         self.batch.bind("<Return>", self.open_workbook)
         self.file_menu = tk.Menu(self.batch, tearoff=False)
         self.file_menu.add_command(label="Open file", command=self.open_workbook)
+        self.file_menu.add_command(label="Open file location", command=self.open_file_location)
         self.file_menu.add_command(label="Remove from list", command=self.remove_submission)
         self.file_menu.add_command(label="Regrade", command=self.regrade_submission)
         self.batch.bind("<Button-3>", self.show_file_menu)
@@ -449,6 +450,21 @@ class App:
                 subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
         except OSError as error:
             messagebox.showerror("Could not open workbook", str(error))
+
+    def open_file_location(self):
+        result = self.selected()
+        if not result:
+            return
+        folder = Path(result["source_path"]).parent
+        try:
+            if not folder.is_dir():
+                raise FileNotFoundError(folder)
+            if sys.platform == "win32":
+                os.startfile(str(folder))
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
+        except OSError as error:
+            messagebox.showerror("Could not open file location", str(error))
 
     def clear(self):
         self.results.clear()

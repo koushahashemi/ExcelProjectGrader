@@ -3,6 +3,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, LineChart, Reference
@@ -10,7 +11,7 @@ from openpyxl.pivot.cache import CacheDefinition, CacheField, CacheSource, Works
 from openpyxl.pivot.table import DataField, Location, RowColField, TableDefinition
 from openpyxl.worksheet.table import Table
 
-from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, formula_matches, grade
+from grader import COUNTRY_ROWS, MAXIMUM, RUBRIC, formula_matches, grade, load_pair
 from reports import benchmark, export_report, html_report
 
 
@@ -54,6 +55,38 @@ def submission(path):
 
 
 class TestGrader(unittest.TestCase):
+    def test_strict_workbook_keeps_chart_and_grades(self):
+        with TemporaryDirectory() as directory:
+            standard = Path(directory) / "standard.xlsx"
+            strict = Path(directory) / "strict.xlsx"
+            submission(standard)
+            with ZipFile(standard) as source, ZipFile(strict, "w") as target:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name == "xl/charts/chart1.xml":
+                        data = data.replace(
+                            b"</chartSpace>",
+                            b'<spPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                            b'<a:solidFill><a:schemeClr val="tx1"><a:lumOff val="35%"/>'
+                            b'</a:schemeClr></a:solidFill></spPr></chartSpace>',
+                        )
+                    if name.endswith((".xml", ".rels")):
+                        for family in (b"spreadsheetml", b"officeDocument", b"drawingml"):
+                            data = data.replace(
+                                b"http://schemas.openxmlformats.org/" + family + b"/2006/",
+                                b"http://purl.oclc.org/ooxml/" + family + b"/",
+                            )
+                    target.writestr(name, data)
+
+            book, cached = load_pair(strict)
+            try:
+                self.assertEqual(1, len(book["Bar Chart"]._charts))
+                self.assertEqual(250, cached["Bar Chart"]["B2"].value)
+            finally:
+                book.close()
+                cached.close()
+            self.assertEqual(grade(standard)["total"], grade(strict)["total"])
+
     def test_rubric_and_formula_variants(self):
         self.assertEqual((len(RUBRIC), MAXIMUM), (25, 46))
         columns = {"Units Sold": 10, "Unit Price": 11}
