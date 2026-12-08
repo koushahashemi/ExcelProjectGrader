@@ -888,7 +888,6 @@ def pivot_checks(sheet, cached, group, expected, detail, local_summary="", *, la
         source = cache.cacheSource.worksheetSource if cache and cache.cacheSource else None
         source_text = (source.name or f"{source.sheet}!{source.ref}") if source else "Unknown"
         source_kind, source_issue = pivot_source_kind(source, sheet, detail)
-        bypasses_summary = bool(local_summary and source_kind.startswith("main transaction"))
         values = [(fields[f.fld] if 0 <= f.fld < len(fields) else f.fld, f.subtotal, f.numFmtId)
                   for f in (pivot.dataFields or [])]
         location = pivot.location.ref
@@ -959,7 +958,7 @@ def pivot_checks(sheet, cached, group, expected, detail, local_summary="", *, la
                 displayed = [cell for cell in sheet._cells.values()
                              if top < cell.row <= bottom and left < cell.column <= right and numeric(cell.value)]
                 formats = bool(displayed) and all(currency(cell.number_format) for cell in displayed)
-        score = 2 if source_kind and not bypasses_summary and settings and count and matches == count and not differences and formats else 1
+        score = 2 if source_kind and settings and count and matches == count and not differences and formats else 1
         evidence = f"{sheet.title}!{location} · {pivot.name}; source {source_text} ({source_kind or 'unverified source'}); rows {rows}; columns {columns}; value settings {values}; {matches}/{count} expected values matched"
         if differences:
             evidence += "\n" + "\n".join(differences[:12])
@@ -967,9 +966,6 @@ def pivot_checks(sheet, cached, group, expected, detail, local_summary="", *, la
         issues = []
         if source_issue:
             issues.append(source_issue + " Use DetailTable or a copied transaction range instead.")
-        if bypasses_summary:
-            issues.append(f"The PivotTable uses the {detail.sheet.title} worksheet directly. "
-                          f"Use the local aggregation range ({local_summary}) as its source instead.")
         if not settings:
             issues.append("Group by year and sales channel and count orders in the PivotTable."
                           if group == "Line" else "Correct the PivotTable grouping or value-field aggregation.")

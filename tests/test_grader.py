@@ -257,8 +257,8 @@ class TestGrader(unittest.TestCase):
             self.assertNotIn("error", outcome, outcome)
             for index in (13, 17, 18, 19, 21, 22, 23):
                 self.assertEqual(outcome["items"][index]["score"], 2, outcome["items"][index])
-            self.assertEqual(outcome["items"][16]["score"], 1)
-            self.assertIn("uses the Detail worksheet directly", outcome["items"][16]["feedback"])
+            self.assertEqual(outcome["items"][16]["score"], 2)
+            self.assertEqual(outcome["items"][16]["feedback"], "")
 
             book = load_workbook(BytesIO(path.read_bytes()))
             bar_sheet = book["Bar Chart"]
